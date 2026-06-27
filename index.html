@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>图片转动态粒子 (8-bit 优化版)</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000; /* 黑色背景更能突显辉光和粒子 */
+            overflow: hidden;
+            font-family: 'Arial', sans-serif;
+            cursor: default; /* 默认光标 */
+        }
+
+        #canvas-container {
+            width: 100%;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        canvas {
+            border: 1px solid #333;
+            display: none; /* 初始隐藏，加载图片后再显示 */
+        }
+
+        /* 控制面板样式 */
+        #controls {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(255, 255, 255, 0.15);
+            backdrop-filter: blur(5px);
+            padding: 20px;
+            border-radius: 10px;
+            color: #fff;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            z-index: 10; /* 确保在 Canvas 之上 */
+        }
+
+        .control-group {
+            margin-bottom: 15px;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 5px;
+            font-size: 14px;
+        }
+
+        input[type="range"] {
+            width: 200px;
+            accent-color: #00f2fe; /* 滑块颜色 */
+        }
+
+        input[type="file"] {
+            margin-bottom: 15px;
+            font-size: 12px;
+        }
+        
+        #loading-text {
+            color: #aaa;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 5;
+        }
+    </style>
+</head>
+<body>
+
+<div id="controls">
+    <div class="control-group">
+        <label for="imageInput">1. 选择图片 (推荐 PNG):</label>
+        <input type="file" id="imageInput" accept="image/*">
+    </div>
+
+    <div class="control-group">
+        <label for="resolutionSlider">2. 8-bit 效果 (分辨率): <span id="resolutionVal">64x64</span></label>
+        <input type="range" id="resolutionSlider" min="32" max="128" value="64" step="16">
+    </div>
+
+    <div class="control-group">
+        <label for="densitySlider">3. 粒子数量: <span id="densityVal">中等</span></label>
+        <input type="range" id="densitySlider" min="1" max="5" value="2" step="1">
+    </div>
+
+    <div class="control-group">
+        <label for="glowSlider">4. 辉光强度: <span id="glowVal">20</span></label>
+        <input type="range" id="glowSlider" min="0" max="50" value="20">
+    </div>
+    <p style="font-size: 12px; color: #ccc;">提示：鼠标在画布上移动，粒子会跟随或聚集。</p>
+</div>
+
+<div id="canvas-container">
+    <span id="loading-text">请在左上角选择一张图片开始...</span>
+    <canvas id="mainCanvas"></canvas>
+    <canvas id="offscreenCanvas" style="display:none;"></canvas> 
+</div>
+
+
+<script>
+    /**
+     * 全局变量定义
+     */
+    const mainCanvas = document.getElementById('mainCanvas');
+    const mainCtx = mainCanvas.getContext('2d', { willReadFrequently: true });
+    
+    // 隐藏的 Canvas 和 Context
+    const offscreenCanvas = document.getElementById('offscreenCanvas');
+    const offscreenCtx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+
+    const loadingText = document.getElementById('loading-text');
+
+    // 控件元素
+    const imageInput = document.getElementById('imageInput');
+    const resolutionSlider = document.getElementById('resolutionSlider');
+    const densitySlider = document.getElementById('densitySlider');
+    const glowSlider = document.getElementById('glowSlider');
+    const resolutionValDisplay = document.getElementById('resolutionVal');
+    const densityValDisplay = document.getElementById('densityVal');
+    const glowValDisplay = document.getElementById('glowVal');
+
+    let particlesArray = [];
+    let loadedImage = null; // 存储当前加载的图片对象
+
+    // 鼠标交互数据
+    let mouse = {
+        x: null,
+        y: null,
+        radius: 120 // 鼠标影响半径
+    }
+
+    // 参数设置
+    let settings = {
+        // 8-bit 效果的像素分辨率 (控制隐藏 Canvas 的最大边长)
+        pixelResolution: parseInt(resolutionSlider.value), 
+        // 粒子密度：值越小，从降采样的图片中采样的步长越小，粒子越多
+        particleScanStep: parseInt(densitySlider.value), 
+        glowAmount: parseInt(glowSlider.value)
+    };
+
+
+    /**
+     * 核心功能：图像处理与粒子化
+     */
+    function initParticlesFromImage(image) {
+        // 1. 设置主 Canvas 的尺寸，使其能容纳图片，但不要过大
+        const aspectRatio = image.width / image.height;
+        let displayWidth = Math.min(window.innerWidth * 0.7, image.width);
+        let displayHeight = displayWidth / aspectRatio;
+
+        if (displayHeight > window.innerHeight * 0.7) {
+            displayHeight = window.innerHeight * 0.7;
+            displayWidth = displayHeight * aspectRatio;
+        }
+
+        mainCanvas.width = displayWidth;
+        mainCanvas.height = displayHeight;
+        mainCanvas.style.display = 'block';
+        loadingText.style.display = 'none';
+
+        // 2. 将原始图片绘制到隐藏的 offscreenCanvas 上进行降采样
+        // 保持图片的宽高比，并使其最大边长为 settings.pixelResolution
+        let offscreenWidth = settings.pixelResolution;
+        let offscreenHeight = settings.pixelResolution;
+
+        if (image.width > image.height) {
+            offscreenHeight = Math.round(settings.pixelResolution * (image.height / image.width));
+        } else {
+            offscreenWidth = Math.round(settings.pixelResolution * (image.width / image.height));
+        }
+        
+        offscreenCanvas.width = offscreenWidth;
+        offscreenCanvas.height = offscreenHeight;
+        
+        // 关键：在小画布上绘制大图，实现降采样
+        offscreenCtx.drawImage(image, 0, 0, offscreenWidth, offscreenHeight);
+
+        // 3. 从降采样后的 offscreenCanvas 获取像素数据
+        const imageData = offscreenCtx.getImageData(0, 0, offscreenWidth, offscreenHeight);
+        
+        mainCtx.clearRect(0, 0, mainCanvas.width, mainCanvas.height); // 清空主画布准备画粒子
+
+        particlesArray = []; // 清空旧粒子
+
+        // 4. 遍历降采样后的像素数据生成粒子
+        // particleScanStep 控制从降采样图片中再次采样的密度
+        for (let y = 0; y < offscreenHeight; y += settings.particleScanStep) {
+            for (let x = 0; x < offscreenWidth; x += settings.particleScanStep) {
+                const index = (y * offscreenWidth + x) * 4;
+                
+                const red = imageData.data[index];
+                const green = imageData.data[index + 1];
+                const blue = imageData.data[index + 2];
+                const alpha = imageData.data[index + 3];
+
+                // 过滤条件：只有不透明的像素才生成粒子
+                if (alpha > 128) { 
+                    const color = `rgb(${red},${green},${blue})`;
+                    // 粒子的初始位置需要从 offscreenCanvas 的坐标映射到 mainCanvas 的坐标
+                    const particleX = (x / offscreenWidth) * mainCanvas.width;
+                    const particleY = (y / offscreenHeight) * mainCanvas.height;
+                    
+                    // 粒子大小根据 8-bit 像素格大小和粒子密度来计算
+                    // 确保粒子能填满像素格
+                    const particleSize = Math.max(1, (mainCanvas.width / offscreenWidth) * (settings.particleScanStep * 0.7)); 
+                    particlesArray.push(new Particle(particleX, particleY, color, particleSize));
+                }
+            }
+        }
+        console.log(`8-bit分辨率: ${offscreenWidth}x${offscreenHeight}, 生成粒子数量: ${particlesArray.length}`);
+    }
+
+
+    /**
+     * 粒子类定义
+     */
+    class Particle {
+        constructor(x, y, color, size) {
+            this.x = x; // 当前位置
+            this.y = y;
+            this.originX = x; // 原始位置（用于复位）
+            this.originY = y;
+            this.color = color;
+            this.size = size;
+            this.vx = 0;
+            this.vy = 0;
+            this.friction = 0.92; // 摩擦力，让回到原位的过程更平滑
+            this.ease = 0.08; // 回弹系数 (数值越大，回弹越快)
+            this.randomOffset = Math.random() * 2 * Math.PI; // 用于轻微的随机浮动
+            this.flickerSpeed = Math.random() * 0.05 + 0.01; // 闪烁速度
+        }
+
+        draw() {
+            // 简单添加一个轻微的闪烁效果
+            let currentAlpha = 0.8 + Math.sin(Date.now() * this.flickerSpeed + this.randomOffset) * 0.2;
+            mainCtx.fillStyle = `rgba(${this.color.substring(4, this.color.length - 1)}, ${currentAlpha})`;
+            mainCtx.beginPath();
+            mainCtx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+            mainCtx.fill();
+        }
+
+        update() {
+            // --- 鼠标吸引逻辑 ---
+            if (mouse.x !== null && mouse.y !== null) {
+                let dx = mouse.x - this.x;
+                let dy = mouse.y - this.y;
+                let distance = Math.sqrt(dx * dx + dy * dy);
+
+                let forceDirectionX = dx / distance;
+                let forceDirectionY = dy / distance;
+
+                let maxDistance = mouse.radius;
+                let attractionForce = (maxDistance - distance) / maxDistance; // 距离越近，吸引力越大
+
+                if (distance < mouse.radius) {
+                    // 这里的 5 是吸引力度系数
+                    this.vx += forceDirectionX * attractionForce * 5;
+                    this.vy += forceDirectionY * attractionForce * 5;
+                }
+            }
+            
+            // --- 粒子轻微随机浮动 ---
+            // 确保即使没有鼠标交互，粒子也有一点自然的动态
+            this.vx += Math.sin(Date.now() * 0.0005 + this.randomOffset) * 0.05;
+            this.vy += Math.cos(Date.now() * 0.0005 + this.randomOffset) * 0.05;
+
+
+            // --- 物理运动与复位 ---
+            // 应用速度
+            this.x += this.vx;
+            this.y += this.vy;
+            
+            // 应用摩擦力，让速度慢慢慢下来
+            this.vx *= this.friction;
+            this.vy *= this.friction;
+
+            // 计算当前位置与原始位置的差距
+            let returnDx = this.originX - this.x;
+            let returnDy = this.originY - this.y;
+
+            // 缓慢回到原始位置 (Easing)
+            this.x += returnDx * this.ease;
+            this.y += returnDy * this.ease;
+        }
+    }
+
+    /**
+     * 动画循环
+     */
+    function animate() {
+        // 1. 清空画布
+        mainCtx.clearRect(0, 0, mainCanvas.width, mainCanvas.height);
+        
+        // 2. 设置全局辉光效果
+        mainCtx.globalCompositeOperation = 'lighter'; // 'lighter' 模式让重叠颜色变亮
+        mainCtx.shadowColor = 'rgba(255, 255, 255, 0.8)'; // 白色辉光
+        mainCtx.shadowBlur = settings.glowAmount;
+
+        // 3. 更新并绘制所有粒子
+        for (let i = 0; i < particlesArray.length; i++) {
+            particlesArray[i].update();
+            particlesArray[i].draw();
+        }
+        
+        // 恢复默认的混合模式，以免影响其他可能的绘制
+        mainCtx.globalCompositeOperation = 'source-over';
+        mainCtx.shadowBlur = 0;
+
+        requestAnimationFrame(animate);
+    }
+
+
+    /**
+     * 事件监听器
+     */
+
+    // 监听图片上传
+    imageInput.addEventListener('change', function(e) {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        const reader = new FileReader();
+        reader.onload = function(event) {
+            const img = new Image();
+            img.onload = function() {
+                loadedImage = img; // 保存加载的图片对象
+                initParticlesFromImage(loadedImage); // 初始化粒子
+            }
+            img.src = event.target.result;
+        }
+        reader.readAsDataURL(file);
+        loadingText.innerText = "正在处理图片...";
+    });
+
+    // 监听 8-bit 分辨率滑块 (改变后需要重新生成粒子)
+    resolutionSlider.addEventListener('input', function() {
+        settings.pixelResolution = parseInt(this.value);
+        resolutionValDisplay.innerText = `${this.value}x${this.value}`; // 显示近似分辨率
+        if (loadedImage) {
+             initParticlesFromImage(loadedImage);
+        }
+    });
+
+    // 监听粒子数量滑块 (改变后需要重新生成粒子)
+    densitySlider.addEventListener('input', function() {
+        settings.particleScanStep = parseInt(this.value);
+        let label = "中等";
+        if (settings.particleScanStep <= 1) label = "多";
+        else if (settings.particleScanStep >= 4) label = "少";
+        densityValDisplay.innerText = label;
+
+        if (loadedImage) {
+             initParticlesFromImage(loadedImage);
+        }
+    });
+
+    // 监听辉光滑块 (实时生效，不需要重新生成粒子)
+    glowSlider.addEventListener('input', function() {
+        settings.glowAmount = parseInt(this.value);
+        glowValDisplay.innerText = this.value;
+    });
+
+    // 监听鼠标移动（需要考虑到 Canvas 在页面中的偏移量）
+    mainCanvas.addEventListener('mousemove', function(e) {
+        const rect = mainCanvas.getBoundingClientRect();
+        mouse.x = e.clientX - rect.left; // 使用 clientX/Y 更准确
+        mouse.y = e.clientY - rect.top;
+    });
+
+    // 鼠标移出画布时，重置鼠标位置，让粒子归位
+    mainCanvas.addEventListener('mouseleave', function() {
+        mouse.x = null;
+        mouse.y = null;
+    });
+
+    // 启动动画循环
+    animate();
+
+</script>
+</body>
+</html>
